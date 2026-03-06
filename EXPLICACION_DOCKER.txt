@@ -1,0 +1,253 @@
+﻿GUIA_DOCKER_PROYECTO - practicaFinalDocker
+=========================================
+
+1) Vision general de lo montado
+-------------------------------
+El proyecto levanta 3 contenedores con Docker Compose:
+
+1. db (MySQL 8.0)
+2. backend (Laravel + Apache + PHP 8.4)
+3. frontend (Nginx sirviendo HTML/CSS/JS estaticos)
+
+Puertos publicados en host:
+- MySQL: localhost:3307 -> contenedor:3306
+- Backend: localhost:8080 -> contenedor:80
+- Frontend: localhost:8081 -> contenedor:80
+
+El flujo funcional es:
+Navegador -> Frontend (8081) -> fetch a Backend (8080/alumnos) -> Laravel -> MySQL.
+
+
+2) Orquestacion (docker-compose.yml)
+------------------------------------
+Archivo principal: docker-compose.yml
+
+Servicio `db`:
+- Imagen: mysql:8.0
+- Variables de inicializacion:
+  - MYSQL_DATABASE=laravel_app
+  - MYSQL_USER=laravel_user
+  - MYSQL_PASSWORD=laravel_pass
+  - MYSQL_ROOT_PASSWORD=root_pass
+- Volumen persistente: db_data:/var/lib/mysql
+- Healthcheck:
+  mysqladmin ping -h localhost -uroot -proot_pass
+  Esto permite saber cuando MySQL esta listo para aceptar conexiones.
+
+Servicio `backend`:
+- Build local desde ./backend/Dockerfile
+- `depends_on` con condicion `service_healthy` sobre `db`
+  (el backend no arranca hasta que MySQL este healthy)
+- Variables de entorno de Laravel inyectadas desde Compose
+  (DB_HOST=db para usar el nombre del servicio dentro de la red Docker)
+- Puerto publicado: 8080
+
+Servicio `frontend`:
+- Build local desde ./frontend/Dockerfile
+- `depends_on: backend` (solo orden de arranque, no espera healthcheck)
+- Puerto publicado: 8081
+
+Volumen:
+- db_data: guarda datos de MySQL aunque borres/recrees contenedores.
+
+
+3) Backend Docker (Laravel)
+---------------------------
+Archivo: backend/Dockerfile
+
+Base:
+- FROM php:8.4-apache
+
+Instalacion del sistema:
+- apt: git, curl, unzip, zip, libzip-dev, libonig-dev, libxml2-dev, default-mysql-client
+
+Extensiones PHP instaladas:
+- pdo, pdo_mysql, mysqli, mbstring, zip
+
+Apache:
+- a2enmod rewrite
+- VirtualHost custom copiado a /etc/apache2/sites-available/000-default.conf
+
+Composer:
+- Se copia binario desde imagen oficial composer:2
+
+Aplicacion:
+- WORKDIR /var/www/html
+- COPY de todo el backend al contenedor
+- Se copian:
+  - docker/entrypoint.sh
+  - docker/php.ini
+- chmod +x al entrypoint
+- chown -R www-data:www-data /var/www/html
+
+Ejecucion final:
+- ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+- CMD ["apache2-foreground"]
+
+
+4) Entrypoint del backend (arranque real)
+------------------------------------------
+Archivo: backend/docker/entrypoint.sh
+
+Orden exacto al arrancar contenedor backend:
+1. cd /var/www/html
+2. Si existe composer.json -> composer install --no-interaction --prefer-dist
+3. Si no existe .env y existe .env.example -> copiar .env.example a .env
+4. php artisan key:generate --force || true
+5. php artisan config:clear || true
+6. php artisan cache:clear || true
+7. php artisan migrate --seed --force || true
+8. exec "$@"  (lanza apache2-foreground)
+
+Implicacion importante:
+- En cada arranque del contenedor se intenta instalar dependencias y correr migraciones+seed.
+- El `|| true` evita que el contenedor caiga si alguno de esos comandos falla.
+
+
+5) Configuracion Apache y PHP
+-----------------------------
+Apache (backend/docker/apache/000-default.conf):
+- DocumentRoot: /var/www/html/public
+- AllowOverride All en /public para permitir .htaccess de Laravel
+- Logs en rutas estandar de Apache
+
+PHP (backend/docker/php.ini):
+- upload_max_filesize=64M
+- post_max_size=64M
+- memory_limit=512M
+- max_execution_time=300
+- display_errors=On
+
+
+6) Frontend Docker y consumo API
+--------------------------------
+Archivo: frontend/Dockerfile
+- FROM nginx:alpine
+- COPY . /usr/share/nginx/html
+- EXPOSE 80
+
+El frontend es estatico (sin build de Node). Sirve:
+- index.html
+- styles.css
+- js/app.js
+
+Archivo frontend/js/app.js:
+- URL fija: const API_URL = 'http://localhost:8080/alumnos';
+- Al pulsar boton hace fetch GET a /alumnos
+- Renderiza JSON en lista
+- Gestiona errores HTTP y de red
+
+
+7) Backend Laravel: rutas, middleware y datos
+---------------------------------------------
+Rutas (backend/routes/web.php):
+- GET /               -> vista welcome
+- GET /alumnos        -> index
+- Grupo con middleware AsegurarIdPositivo:
+  - GET /alumnos/{id}
+  - POST /alumnos
+  - PUT /alumnos/{id}
+  - DELETE /alumnos/{id}
+
+Middleware (backend/app/Http/Middleware/AsegurarIdPositivo.php):
+- Lee parametro de ruta `id`
+- Si no es numerico o <= 0 devuelve 400 JSON
+
+Registro de middleware alias:
+- backend/bootstrap/app.php
+- Alias: 'AsegurarIdPositivo'
+
+Persistencia de datos:
+- Migracion alumnos: backend/database/migrations/2026_03_04_182535_create_alumnos_table.php
+- Seeder alumnos: backend/database/seeders/AlumnoSeeder.php
+- DatabaseSeeder llama a AlumnoSeeder y crea tambien un User de prueba
+
+CORS:
+- backend/config/cors.php permite todo:
+  - paths: ['*']
+  - allowed_origins: ['*']
+  - allowed_methods: ['*']
+  - allowed_headers: ['*']
+
+
+8) Flujo completo de ejecucion
+------------------------------
+Fase A: build
+1. docker compose build
+2. Se construyen imagenes backend y frontend desde sus Dockerfile.
+
+Fase B: up
+1. Se crea red de Compose.
+2. Arranca db.
+3. Cuando db pasa healthcheck, arranca backend.
+4. Backend ejecuta entrypoint (composer + key + clear + migrate/seed) y luego Apache.
+5. Arranca frontend (Nginx).
+
+Fase C: uso
+1. Usuario entra en http://localhost:8081
+2. Boton "Cargar datos" -> GET http://localhost:8080/alumnos
+3. Laravel consulta tabla `alumnos` en MySQL
+4. Respuesta JSON vuelve al navegador
+
+
+9) Comandos utiles (operacion diaria)
+-------------------------------------
+Levantar todo reconstruyendo:
+- docker compose up --build -d
+
+Ver estado:
+- docker compose ps
+
+Ver logs de todo:
+- docker compose logs -f
+
+Ver logs solo backend:
+- docker compose logs -f backend
+
+Entrar a shell backend:
+- docker compose exec backend bash
+
+Comandos Laravel en backend:
+- docker compose exec backend php artisan migrate
+- docker compose exec backend php artisan db:seed
+- docker compose exec backend php artisan route:list
+
+Entrar a MySQL como root desde host:
+- mysql -h 127.0.0.1 -P 3307 -u root -p
+  (password: root_pass)
+
+Parar manteniendo datos:
+- docker compose down
+
+Parar borrando tambien volumen DB:
+- docker compose down -v
+
+
+10) Puntos menos convencionales / a vigilar
+-------------------------------------------
+1. El backend usa php:8.4-apache (no 8.2).
+2. El frontend consume /alumnos (no /api/users).
+3. Las rutas estan en web.php, no en api.php.
+4. En comentarios del controlador pone /api/alumnos, pero la ruta real publicada es /alumnos.
+5. `POST /alumnos` esta dentro del grupo con middleware de `id`:
+   - Como POST no tiene {id}, ese middleware puede devolver 400 segun implementacion actual.
+6. `destroy()` devuelve status 204 con body JSON; por norma HTTP, 204 suele ir sin body.
+7. El entrypoint corre `composer install` en cada arranque, lo que aumenta tiempo de inicio.
+8. El entrypoint usa `|| true` en pasos criticos:
+   - si migraciones fallan, el contenedor sigue arriba igualmente.
+9. No hay volumen bind-mount del codigo para backend/frontend:
+   - cambios locales no se reflejan dentro del contenedor sin rebuild/recreate.
+10. CORS abierto a todo (`*`), valido para practica, inseguro para produccion.
+11. En el repo hay desajustes con README (documentacion no totalmente alineada con el estado real).
+
+
+11) Checklist rapido de verificacion
+------------------------------------
+1. docker compose up --build -d
+2. Abrir http://localhost:8080 (Laravel responde)
+3. Abrir http://localhost:8081 (frontend carga)
+4. Pulsar "Cargar datos" y comprobar registros
+5. docker compose logs -f backend sin errores graves
+6. docker compose exec backend php artisan migrate:status
+
+Fin.
